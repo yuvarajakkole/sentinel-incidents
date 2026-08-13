@@ -1,0 +1,294 @@
+{
+  "name": "Sentinel — Self-Healing Automation Agent",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## 🛡️ Sentinel — Self-Healing Automation Agent\nWhen ANY workflow fails, Sentinel:\n1. Catches the error (Error Trigger)\n2. Pulls the broken workflow's JSON via the n8n API\n3. Root-causes it with an LLM (redacts secrets first)\n4. Opens a **GitHub PR** with an incident report + proposed patch\n5. Pings you on Telegram\n\n**It never auto-merges — a human always reviews.**\n\nFree stack: n8n · Groq LLM · GitHub · Telegram.\n\n### After import\n- Set the 4 values in the ⚙️ Config node.\n- Attach credentials to the coloured nodes (see README).\n- Point other workflows' *Error Workflow* → this workflow.",
+        "height": 340,
+        "width": 420,
+        "color": 4
+      },
+      "id": "note_intro",
+      "name": "Read Me First",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [-320, 120]
+    },
+    {
+      "parameters": {},
+      "id": "err_trigger",
+      "name": "On Any Workflow Error",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [-40, 360]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": false, "leftValue": "", "typeValidation": "loose" },
+          "combinator": "and",
+          "conditions": [
+            { "id": "g1", "leftValue": "={{ $json.workflow.name }}", "rightValue": "Sentinel", "operator": { "type": "string", "operation": "contains" } }
+          ]
+        },
+        "options": {}
+      },
+      "id": "if_loopguard",
+      "name": "Loop Guard (skip self)",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [180, 360]
+    },
+    {
+      "parameters": {
+        "chatId": "PASTE_YOUR_TELEGRAM_CHAT_ID",
+        "text": "=🛑 *Sentinel itself failed* — human needed.\nWorkflow: {{ $json.workflow.name }}\nError: {{ $json.execution.error.message }}\n🔗 {{ $json.execution.url }}",
+        "additionalFields": { "parse_mode": "Markdown" }
+      },
+      "id": "tg_selffail",
+      "name": "Sentinel Self-Failed Alert",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [400, 160],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            { "id": "c1", "name": "owner", "value": "your-github-username", "type": "string" },
+            { "id": "c2", "name": "repo", "value": "your-workflows-repo", "type": "string" },
+            { "id": "c3", "name": "base_branch", "value": "main", "type": "string" },
+            { "id": "c4", "name": "n8n_api_url", "value": "http://localhost:5678", "type": "string" }
+          ]
+        },
+        "options": {}
+      },
+      "id": "set_config",
+      "name": "Config",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [400, 420]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            { "id": "e1", "name": "workflow_id", "value": "={{ $('On Any Workflow Error').item.json.workflow.id }}", "type": "string" },
+            { "id": "e2", "name": "workflow_name", "value": "={{ $('On Any Workflow Error').item.json.workflow.name }}", "type": "string" },
+            { "id": "e3", "name": "failed_node", "value": "={{ $('On Any Workflow Error').item.json.execution.lastNodeExecuted }}", "type": "string" },
+            { "id": "e4", "name": "error_message", "value": "={{ $('On Any Workflow Error').item.json.execution.error.message }}", "type": "string" },
+            { "id": "e5", "name": "error_stack", "value": "={{ $('On Any Workflow Error').item.json.execution.error.stack || '' }}", "type": "string" },
+            { "id": "e6", "name": "execution_id", "value": "={{ $('On Any Workflow Error').item.json.execution.id }}", "type": "string" },
+            { "id": "e7", "name": "execution_url", "value": "={{ $('On Any Workflow Error').item.json.execution.url || '' }}", "type": "string" },
+            { "id": "e8", "name": "received_at", "value": "={{ $now.toISO() }}", "type": "string" }
+          ]
+        },
+        "options": {}
+      },
+      "id": "set_incident",
+      "name": "Extract Incident",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [620, 420]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $('Config').item.json.n8n_api_url }}/api/v1/workflows/{{ $json.workflow_id }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": { "timeout": 15000 }
+      },
+      "id": "http_fetchwf",
+      "name": "Fetch Failing Workflow (n8n API)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [840, 420],
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true,
+      "credentials": {
+        "httpHeaderAuth": { "id": "", "name": "n8n API (X-N8N-API-KEY)" }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const inc = $('Extract Incident').item.json;\nconst wf = $json || {};\nlet failNode = null;\ntry { failNode = (wf.nodes || []).find(n => n.name === inc.failed_node) || null; } catch (e) { failNode = null; }\nconst redact = (s) => String(s || '').replace(/(Bearer\\s+)[\\w.\\-]+/gi, '$1***').replace(/(ghp_|sk-|xox[bap]-|AIza)[\\w.\\-]{6,}/g, '***REDACTED***').replace(/((?:api[_-]?key|token|password|secret)\\s*[:=]\\s*)\\S+/gi, '$1***');\nconst params = failNode ? JSON.stringify(failNode.parameters || {}, null, 2) : '(failing node not found in workflow JSON)';\nconst redactedParams = redact(params).slice(0, 2500);\nconst err = redact(inc.error_message).slice(0, 1500);\nconst stack = redact(inc.error_stack).slice(0, 1500);\nconst system_prompt = `You are Sentinel, a senior SRE and n8n automation expert. Diagnose the failed automation and reply with STRICT JSON only (no markdown, no prose). Use exactly these keys: severity (SEV1|SEV2|SEV3), category (auth|null-data|rate-limit|schema|logic|network|config|unknown), root_cause (<=60 words), fix_summary (<=40 words), patch_type (code|parameter|config|manual), patch (corrected code, corrected node parameters, or numbered manual steps), test_suggestion (<=30 words), confidence (0-1), requires_human (boolean). SEV1 = data loss or outage, SEV2 = feature broken, SEV3 = minor. Be concrete and actionable.`;\nconst user_prompt = ['WORKFLOW: ' + inc.workflow_name, 'FAILED NODE: ' + inc.failed_node + ' (type: ' + (failNode ? failNode.type : 'unknown') + ')', 'NODE PARAMETERS (redacted):', redactedParams, '', 'ERROR MESSAGE:', err, '', 'STACK (redacted):', stack].join('\\n');\nreturn [{ json: { ...inc, failed_node_type: failNode ? failNode.type : 'unknown', system_prompt, user_prompt } }];"
+      },
+      "id": "code_redact",
+      "name": "Redact & Locate Node",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1060, 420]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.groq.com/openai/v1/chat/completions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": { "parameters": [ { "name": "Content-Type", "value": "application/json" } ] },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: 'llama-3.3-70b-versatile', temperature: 0.2, response_format: { type: 'json_object' }, messages: [ { role: 'system', content: $json.system_prompt }, { role: 'user', content: $json.user_prompt } ] }) }}",
+        "options": { "timeout": 40000 }
+      },
+      "id": "http_llm",
+      "name": "AI Root-Cause & Patch",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1280, 420],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "httpHeaderAuth": { "id": "", "name": "Groq API (Header Auth)" }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const inc = $('Extract Incident').item.json;\nconst red = $('Redact & Locate Node').item.json;\nconst cfg = $('Config').item.json;\nlet content = '';\ntry { content = $json.choices[0].message.content; } catch (e) { content = ''; }\nlet d = {};\ntry { d = JSON.parse(content); } catch (e) { const m = content && content.match(/\\{[\\s\\S]*\\}/); if (m) { try { d = JSON.parse(m[0]); } catch (e2) {} } }\nconst sev = ['SEV1','SEV2','SEV3'].includes(d.severity) ? d.severity : 'SEV3';\nconst conf = Math.max(0, Math.min(1, Number(d.confidence) || 0));\nconst requiresHuman = d.requires_human === true || conf < 0.5;\nconst safeName = (String(inc.workflow_name || 'workflow').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40)) || 'workflow';\nconst execId = String(inc.execution_id || 'na');\nconst branch = 'sentinel/fix-' + safeName + '-' + execId;\nconst date = String(inc.received_at || '').slice(0, 10) || 'na';\nconst path = 'sentinel/incidents/' + date + '-' + safeName + '-' + execId + '.md';\nconst emoji = requiresHuman ? '⚠️' : '🤖';\nconst pr_title = sev + ' fix(' + safeName + '): ' + String(d.fix_summary || 'auto-diagnosed incident').slice(0, 60);\nconst patchBlock = typeof d.patch === 'string' ? d.patch : JSON.stringify(d.patch || {}, null, 2);\nconst F = String.fromCharCode(96, 96, 96);\nconst report = ['# ' + emoji + ' Sentinel Incident Report', '', '**Workflow:** ' + inc.workflow_name, '**Failed node:** ' + inc.failed_node + ' (' + (red.failed_node_type || 'unknown') + ')', '**Severity:** ' + sev + '  |  **Category:** ' + (d.category || 'unknown') + '  |  **Confidence:** ' + Math.round(conf * 100) + '%', '**When:** ' + inc.received_at, '**Execution:** ' + (inc.execution_url || 'n/a'), '', '## Root cause', d.root_cause || 'Could not determine automatically — human review required.', '', '## Proposed fix (' + (d.patch_type || 'manual') + ')', d.fix_summary || '', '', F, patchBlock || '(no automatic patch generated)', F, '', '## Suggested test', d.test_suggestion || 'Re-run with the failing payload and confirm the node passes.', '', '## Raw error (redacted upstream)', F, String(inc.error_message || '').slice(0, 800), F, '', '---', requiresHuman ? '> ⚠️ **Low confidence / human review strongly required.** Do not merge without validation.' : '> 🤖 Auto-diagnosed by Sentinel. Review, test, then merge.', '*Generated by Sentinel — the self-healing automation agent. This PR never auto-merges.*'].join('\\n');\nconst file_content_b64 = Buffer.from(report, 'utf8').toString('base64');\nreturn [{ json: { workflow_name: inc.workflow_name, failed_node: inc.failed_node, execution_url: inc.execution_url, severity: sev, category: d.category || 'unknown', confidence: conf, requires_human: requiresHuman, root_cause: d.root_cause || '', fix_summary: d.fix_summary || '', branch, path, pr_title, pr_body: report, file_content_b64, owner: cfg.owner, repo: cfg.repo, base: cfg.base_branch, emoji } }];"
+      },
+      "id": "code_parse",
+      "name": "Parse Diagnosis",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1500, 420]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "=https://api.github.com/repos/{{ $json.owner }}/{{ $json.repo }}/git/ref/heads/{{ $json.base }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": { "parameters": [ { "name": "Accept", "value": "application/vnd.github+json" }, { "name": "User-Agent", "value": "sentinel-n8n" }, { "name": "X-GitHub-Api-Version", "value": "2022-11-28" } ] },
+        "options": { "timeout": 15000 }
+      },
+      "id": "gh_getsha",
+      "name": "GitHub · Get Base SHA",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1720, 420],
+      "credentials": {
+        "httpHeaderAuth": { "id": "", "name": "GitHub PAT (Header Auth)" }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.github.com/repos/{{ $('Parse Diagnosis').item.json.owner }}/{{ $('Parse Diagnosis').item.json.repo }}/git/refs",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": { "parameters": [ { "name": "Accept", "value": "application/vnd.github+json" }, { "name": "User-Agent", "value": "sentinel-n8n" }, { "name": "X-GitHub-Api-Version", "value": "2022-11-28" } ] },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ ref: 'refs/heads/' + $('Parse Diagnosis').item.json.branch, sha: $json.object.sha }) }}",
+        "options": { "timeout": 15000 }
+      },
+      "id": "gh_branch",
+      "name": "GitHub · Create Fix Branch",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1940, 420],
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "httpHeaderAuth": { "id": "", "name": "GitHub PAT (Header Auth)" }
+      }
+    },
+    {
+      "parameters": {
+        "method": "PUT",
+        "url": "=https://api.github.com/repos/{{ $('Parse Diagnosis').item.json.owner }}/{{ $('Parse Diagnosis').item.json.repo }}/contents/{{ $('Parse Diagnosis').item.json.path }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": { "parameters": [ { "name": "Accept", "value": "application/vnd.github+json" }, { "name": "User-Agent", "value": "sentinel-n8n" }, { "name": "X-GitHub-Api-Version", "value": "2022-11-28" } ] },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ message: 'chore(sentinel): incident report + proposed fix', content: $('Parse Diagnosis').item.json.file_content_b64, branch: $('Parse Diagnosis').item.json.branch }) }}",
+        "options": { "timeout": 15000 }
+      },
+      "id": "gh_commit",
+      "name": "GitHub · Commit Report + Patch",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2160, 420],
+      "credentials": {
+        "httpHeaderAuth": { "id": "", "name": "GitHub PAT (Header Auth)" }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.github.com/repos/{{ $('Parse Diagnosis').item.json.owner }}/{{ $('Parse Diagnosis').item.json.repo }}/pulls",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": { "parameters": [ { "name": "Accept", "value": "application/vnd.github+json" }, { "name": "User-Agent", "value": "sentinel-n8n" }, { "name": "X-GitHub-Api-Version", "value": "2022-11-28" } ] },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ title: $('Parse Diagnosis').item.json.pr_title, head: $('Parse Diagnosis').item.json.branch, base: $('Parse Diagnosis').item.json.base, body: $('Parse Diagnosis').item.json.pr_body }) }}",
+        "options": { "timeout": 15000 }
+      },
+      "id": "gh_pr",
+      "name": "GitHub · Open Pull Request",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2380, 420],
+      "credentials": {
+        "httpHeaderAuth": { "id": "", "name": "GitHub PAT (Header Auth)" }
+      }
+    },
+    {
+      "parameters": {
+        "chatId": "PASTE_YOUR_TELEGRAM_CHAT_ID",
+        "text": "={{ $('Parse Diagnosis').item.json.emoji }} *Sentinel* — {{ $('Parse Diagnosis').item.json.severity }} incident auto-handled\nWorkflow: {{ $('Parse Diagnosis').item.json.workflow_name }}\nFailed node: {{ $('Parse Diagnosis').item.json.failed_node }}\nRoot cause: {{ $('Parse Diagnosis').item.json.root_cause }}\nConfidence: {{ ($('Parse Diagnosis').item.json.confidence * 100).toFixed(0) }}%\nPR #{{ $json.number }} → {{ $json.html_url }}\n{{ $('Parse Diagnosis').item.json.requires_human ? '⚠️ Human review required before merge.' : '✅ Review-ready. Never auto-merges.' }}",
+        "additionalFields": { "parse_mode": "Markdown" }
+      },
+      "id": "tg_incident",
+      "name": "Telegram · Incident + PR",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [2600, 420],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "content": "### Credentials to attach\n- **n8n API** → Header Auth, name `X-N8N-API-KEY`, value = your n8n API key (Settings → n8n API). → *Fetch Failing Workflow*\n- **Groq** → Header Auth, name `Authorization`, value `Bearer <groq_key>`. → *AI Root-Cause & Patch*\n- **GitHub PAT** → Header Auth, name `Authorization`, value `Bearer <github_token>` (scope: repo). → all *GitHub* nodes\n- **Telegram** → bot token from @BotFather. → both Telegram nodes",
+        "height": 260,
+        "width": 420,
+        "color": 5
+      },
+      "id": "note_creds",
+      "name": "Credentials",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [1500, 60]
+    }
+  ],
+  "connections": {
+    "On Any Workflow Error": { "main": [ [ { "node": "Loop Guard (skip self)", "type": "main", "index": 0 } ] ] },
+    "Loop Guard (skip self)": {
+      "main": [
+        [ { "node": "Sentinel Self-Failed Alert", "type": "main", "index": 0 } ],
+        [ { "node": "Config", "type": "main", "index": 0 } ]
+      ]
+    },
+    "Config": { "main": [ [ { "node": "Extract Incident", "type": "main", "index": 0 } ] ] },
+    "Extract Incident": { "main": [ [ { "node": "Fetch Failing Workflow (n8n API)", "type": "main", "index": 0 } ] ] },
+    "Fetch Failing Workflow (n8n API)": { "main": [ [ { "node": "Redact & Locate Node", "type": "main", "index": 0 } ] ] },
+    "Redact & Locate Node": { "main": [ [ { "node": "AI Root-Cause & Patch", "type": "main", "index": 0 } ] ] },
+    "AI Root-Cause & Patch": { "main": [ [ { "node": "Parse Diagnosis", "type": "main", "index": 0 } ] ] },
+    "Parse Diagnosis": { "main": [ [ { "node": "GitHub · Get Base SHA", "type": "main", "index": 0 } ] ] },
+    "GitHub · Get Base SHA": { "main": [ [ { "node": "GitHub · Create Fix Branch", "type": "main", "index": 0 } ] ] },
+    "GitHub · Create Fix Branch": { "main": [ [ { "node": "GitHub · Commit Report + Patch", "type": "main", "index": 0 } ] ] },
+    "GitHub · Commit Report + Patch": { "main": [ [ { "node": "GitHub · Open Pull Request", "type": "main", "index": 0 } ] ] },
+    "GitHub · Open Pull Request": { "main": [ [ { "node": "Telegram · Incident + PR", "type": "main", "index": 0 } ] ] }
+  },
+  "settings": { "executionOrder": "v1" },
+  "pinData": {}
+}
